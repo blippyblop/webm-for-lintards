@@ -1,8 +1,9 @@
 #pragma once
-// Preview decoder with a persistent on-disk frame cache and a background
-// "indexer" that expands a prefetch window around the cursor (our ffmpeg-only
-// analogue of FFMS2's .ffindex: no frame data in FFMS's case, but here we cache
-// decoded preview JPEGs so revisits/seeks are instant).
+// Preview engine: per-seek ffmpeg decode is inherently slow, so we
+//  - keep a secure transient decoded-frame cache (memory + disk),
+//  - pre-index the whole clip at low resolution in the background (nice'd),
+//  - prefetch windows around the cursor (expanding while idle),
+//  - ingest prefetched frames in small chunks on the UI thread (no freezes).
 
 #include "core/videoinfo.h"
 
@@ -48,37 +49,58 @@ signals:
 private slots:
     void onProcFinished(int exitCode, QProcess::ExitStatus status);
     void onBurstFinished(int exitCode, QProcess::ExitStatus status);
+    void onIndexFinished(int exitCode, QProcess::ExitStatus status);
+    void ingestTick();
 
 private:
     void startDecode(int frame);
     void scheduleBurst(int centerFrame);
     void startBurst(int centerFrame);
+    void startSequentialIndex();
     QString buildVf(double t) const;
     QString diskPath(const QString& vf, int frame) const;
+    QString seqPath(int frame) const;
     bool loadFromDisk(const QString& vf, int frame, QImage& out) const;
+    bool loadSeq(int frame, QImage& out) const;
     void saveToDisk(const QString& vf, int frame, const QImage& img) const;
 
     QString ffmpegPath_ = QStringLiteral("ffmpeg");
     QString sourcePath_;
     VideoInfo info_;
-    QTemporaryDir* tempDir_ = nullptr;  // secure 0700 dir, auto-removed on exit
-    QString tempRoot_;           // per-engine transient cache root (removed on exit)
-    QString cacheRoot_;          // per-source disk cache directory
+    QTemporaryDir* tempDir_ = nullptr;
+    QString tempRoot_;
+    QString cacheRoot_;
+    QString seqDir_;
+    QString rawVf_;              // scale-only chain (for the unfiltered pre-index)
     FrameCache* cache_ = nullptr;
+
     QProcess* proc_ = nullptr;
     QProcess* burstProc_ = nullptr;
+    QProcess* indexProc_ = nullptr;
     QTimer* burstTimer_ = nullptr;
-    QString burstDir_;           // temp dir for the current burst
+    QTimer* ingestTimer_ = nullptr;
+
+    QString burstDir_;
     bool busy_ = false;
     int currentFrame_ = -1;
     int pendingFrame_ = -1;
     int burstCenter_ = 0;
     int burstStart_ = 0;
     int burstCount_ = 0;
-    int expansion_ = 1;          // grows the background window while idle
+    int expansion_ = 1;
     bool burstRunning_ = false;
+    bool seqIndexing_ = false;
     QString currentVf_;
     QString burstVf_;
+
+    // Chunked ingest of a finished burst (keeps the UI responsive).
+    bool ingestActive_ = false;
+    bool burstDone_ = false;
+    int ingestStart_ = 0;
+    int ingestNext_ = 0;
+    int ingestCount_ = 0;
+    QString ingestVf_;
+
     std::function<QString(double)> filterProvider_;
 };
 

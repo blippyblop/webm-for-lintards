@@ -4,11 +4,11 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
-#include <QStandardPaths>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -19,14 +19,11 @@
 namespace wc {
 
 PreviewEngine::PreviewEngine(QObject* parent)
-    : QObject(parent), cache_(new FrameCache) {
-    // Transient cache in a *secure* (0700, random name) temp dir. QTemporaryDir
-    // removes it on destruction; we also clear it when a new input is loaded.
+    : QObject(parent), cache_(new FrameCache(300 * 1024 * 1024)) {
     tempDir_ = new QTemporaryDir(QDir::tempPath() + QStringLiteral("/webmforlintards_preview_XXXXXX"));
     if (tempDir_->isValid()) {
         tempRoot_ = tempDir_->path();
     } else {
-        // Fallback (shouldn't happen): unique-ish path, locked down.
         tempRoot_ = QDir::tempPath() + QStringLiteral("/webmforlintards_preview_") +
                     QString::number(static_cast<qulonglong>(QCoreApplication::applicationPid())) +
                     QLatin1Char('_') + QString::number(reinterpret_cast<quintptr>(this), 16);
@@ -37,33 +34,36 @@ PreviewEngine::PreviewEngine(QObject* parent)
 
     burstTimer_ = new QTimer(this);
     burstTimer_->setSingleShot(true);
-    burstTimer_->setInterval(220);
+    burstTimer_->setInterval(60);   // snappier than before
     connect(burstTimer_, &QTimer::timeout, this, [this]() {
-        if (!burstRunning_) startBurst(burstCenter_);
+        if (!burstRunning_ && !ingestActive_) startBurst(burstCenter_);
     });
+
+    ingestTimer_ = new QTimer(this);
+    ingestTimer_->setInterval(16);
+    connect(ingestTimer_, &QTimer::timeout, this, &PreviewEngine::ingestTick);
 }
 
 PreviewEngine::~PreviewEngine() {
     cancel();
     delete cache_;
-    delete tempDir_;   // auto-removes the tree
+    delete tempDir_;
 }
 
 void PreviewEngine::setSource(const QString& path, const VideoInfo& info) {
     cancel();
-    // New input -> discard the previous file's transient cache.
+
     if (!cacheRoot_.isEmpty()) QDir(cacheRoot_).removeRecursively();
     if (!burstDir_.isEmpty()) QDir(burstDir_).removeRecursively();
-    cacheRoot_.clear();
-    burstDir_.clear();
+    if (!seqDir_.isEmpty()) QDir(seqDir_).removeRecursively();
 
     sourcePath_ = path;
     info_ = info;
     cache_->clear();
     pendingFrame_ = -1;
     expansion_ = 1;
+    rawVf_ = info_.width > 960 ? QStringLiteral("scale=960:-2") : QString();
 
-    // Per-source cache inside the transient temp root, keyed by path+size+mtime.
     const QFileInfo fi(path);
     const QString key = QString::fromLatin1(
         QCryptographicHash::hash((path + QLatin1Char('|') + QString::number(fi.size()) +
@@ -74,18 +74,27 @@ void PreviewEngine::setSource(const QString& path, const VideoInfo& info) {
     cacheRoot_ = tempRoot_ + QLatin1Char('/') + key;
     QDir().mkpath(cacheRoot_);
     QFile::setPermissions(cacheRoot_, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
-                                           QFileDevice::ExeOwner);
+                                          QFileDevice::ExeOwner);
+
+    seqDir_ = tempRoot_ + QStringLiteral("/seq");
+    QDir().mkpath(seqDir_);
+    QFile::setPermissions(seqDir_, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                       QFileDevice::ExeOwner);
+
+    startSequentialIndex();
 }
 
 void PreviewEngine::clear() {
     cancel();
     if (!cacheRoot_.isEmpty()) QDir(cacheRoot_).removeRecursively();
     if (!burstDir_.isEmpty()) QDir(burstDir_).removeRecursively();
+    if (!seqDir_.isEmpty()) QDir(seqDir_).removeRecursively();
     sourcePath_.clear();
     info_ = VideoInfo{};
     cache_->clear();
     cacheRoot_.clear();
     burstDir_.clear();
+    seqDir_.clear();
 }
 
 void PreviewEngine::clearCache() { cache_->clear(); }
@@ -98,9 +107,9 @@ void PreviewEngine::setFilterProvider(std::function<QString(double)> fn) {
 QString PreviewEngine::buildVf(double t) const {
     QString vf;
     if (filterProvider_) vf = filterProvider_(t);
-    if (info_.width > 1280) {
+    if (info_.width > 960) {
         if (!vf.isEmpty()) vf += QLatin1Char(',');
-        vf += QStringLiteral("scale=1280:-2");
+        vf += QStringLiteral("scale=960:-2");
     }
     return vf;
 }
@@ -113,19 +122,35 @@ QString PreviewEngine::diskPath(const QString& vf, int frame) const {
            QStringLiteral(".jpg");
 }
 
+QString PreviewEngine::seqPath(int frame) const {
+    if (seqDir_.isEmpty()) return QString();
+    return seqDir_ + QStringLiteral("/f_") +
+           QString::number(frame).rightJustified(8, QLatin1Char('0')) + QStringLiteral(".jpg");
+}
+
 bool PreviewEngine::loadFromDisk(const QString& vf, int frame, QImage& out) const {
     const QString p = diskPath(vf, frame);
     if (p.isEmpty()) return false;
     const QFileInfo fi(p);
-    // Only trust regular, non-symlink files of sane size that we can have written
-    // inside our 0700 temp tree.
     if (!fi.exists() || !fi.isFile() || fi.isSymLink()) return false;
     if (fi.size() <= 0 || fi.size() > 32LL * 1024 * 1024) return false;
     QImage img(p);
-    if (img.isNull()) {
-        QFile::remove(p);
-        return false;
-    }
+    if (img.isNull()) { QFile::remove(p); return false; }
+    out = img;
+    return true;
+}
+
+bool PreviewEngine::loadSeq(int frame, QImage& out) const {
+    const QString p = seqPath(frame);
+    if (p.isEmpty()) return false;
+    const QFileInfo fi(p);
+    if (!fi.exists() || !fi.isFile() || fi.isSymLink()) return false;
+    if (fi.size() <= 0 || fi.size() > 32LL * 1024 * 1024) return false;
+    // Don't read the file the indexer is actively writing: require it to be a
+    // little "old" (sequential writer, so only the newest file is in-flight).
+    if (fi.lastModified().msecsTo(QDateTime::currentDateTime()) < 400) return false;
+    QImage img(p);
+    if (img.isNull()) return false;
     out = img;
     return true;
 }
@@ -149,8 +174,22 @@ void PreviewEngine::requestFrame(int frame) {
         return;
     }
 
-    // Persistent disk cache hit? (index-like: no ffmpeg spawn needed)
     const QString vf = buildVf(info_.timeOfFrame(frame));
+
+    // 1) whole-file pre-index (unfiltered): instant
+    if (!rawVf_.isEmpty() || vf.isEmpty()) {
+        if (vf == rawVf_) {
+            QImage seqImg;
+            if (loadSeq(frame, seqImg)) {
+                cache_->insert(frame, seqImg);
+                emit frameReady(frame, seqImg);
+                scheduleBurst(frame);
+                return;
+            }
+        }
+    }
+
+    // 2) persistent disk cache
     QImage diskImg;
     if (loadFromDisk(vf, frame, diskImg)) {
         cache_->insert(frame, diskImg);
@@ -170,7 +209,7 @@ void PreviewEngine::requestFrame(int frame) {
 void PreviewEngine::scheduleBurst(int centerFrame) {
     if (std::abs(centerFrame - burstCenter_) > 2) expansion_ = 1;
     burstCenter_ = centerFrame;
-    if (burstTimer_ && !burstRunning_) burstTimer_->start();
+    if (burstTimer_ && !burstRunning_ && !ingestActive_) burstTimer_->start();
 }
 
 void PreviewEngine::startDecode(int frame) {
@@ -236,21 +275,24 @@ void PreviewEngine::onProcFinished(int exitCode, QProcess::ExitStatus status) {
 }
 
 void PreviewEngine::startBurst(int centerFrame) {
-    if (!hasSource() || burstRunning_) return;
+    if (!hasSource() || burstRunning_ || ingestActive_) return;
     const long long total = info_.frameCount();
     if (total <= 1) return;
 
     const int radius = static_cast<int>(std::max<long long>(1, total / 20));  // ~5%
-    int baseCount = std::min(2 * radius + 1, 80);
+    const int baseCount = std::min(2 * radius + 1, 80);
     int count = std::min(baseCount * expansion_, 320);
     int start = centerFrame - count / 2;
     start = std::clamp(start, 0, static_cast<int>(std::max<long long>(0, total - count)));
     burstStart_ = start;
     burstCount_ = count;
+    burstDone_ = false;
 
     burstDir_ = tempRoot_ + QStringLiteral("/burst");
     QDir dir(burstDir_);
     if (!dir.exists()) QDir().mkpath(burstDir_);
+    QFile::setPermissions(burstDir_, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                         QFileDevice::ExeOwner);
     for (const QString& f : dir.entryList({QStringLiteral("f_*.jpg")}, QDir::Files))
         QFile::remove(dir.filePath(f));
 
@@ -277,7 +319,7 @@ void PreviewEngine::startBurst(int centerFrame) {
 #ifdef Q_OS_UNIX
     program = QStringLiteral("nice");
     args.prepend(ffmpegPath_);
-    args.prepend(QStringLiteral("19"));
+    args.prepend(QStringLiteral("10"));   // gentle, but not starved
     args.prepend(QStringLiteral("-n"));
 #endif
     burstProc_->setProgram(program);
@@ -298,56 +340,136 @@ void PreviewEngine::onBurstFinished(int exitCode, QProcess::ExitStatus status) {
         burstProc_ = nullptr;
     }
     burstRunning_ = false;
-    emit indexingActive(false);
+    burstDone_ = true;
 
+    // Ingest asynchronously in small chunks so the UI never blocks.
+    ingestStart_ = burstStart_;
+    ingestNext_ = 0;
+    ingestCount_ = burstCount_;
+    ingestVf_ = burstVf_;
+    ingestActive_ = true;
+    if (ingestTimer_) ingestTimer_->start();
+}
+
+void PreviewEngine::ingestTick() {
+    if (!ingestActive_) return;
     QDir dir(burstDir_);
-    const QStringList files = dir.entryList({QStringLiteral("f_*.jpg")}, QDir::Files, QDir::Name);
-    for (int i = 0; i < files.size() && i < burstCount_; ++i) {
-        const int frame = burstStart_ + i;
-        const QFileInfo bfi(dir.filePath(files[i]));
-        QImage img;
-        if (bfi.isFile() && !bfi.isSymLink() && bfi.size() > 0 &&
-            bfi.size() <= 32LL * 1024 * 1024)
-            img = QImage(dir.filePath(files[i]));
-        if (!img.isNull()) {
-            if (!cache_->contains(frame)) cache_->insert(frame, img);
-            saveToDisk(burstVf_, frame, img);
+    int processed = 0;
+    while (processed < 4 && ingestNext_ < ingestCount_) {
+        const QString name = QStringLiteral("f_%1.jpg").arg(ingestNext_, 5, 10, QLatin1Char('0'));
+        const QString p = dir.filePath(name);
+        if (!QFile::exists(p)) {
+            if (burstDone_) { ++ingestNext_; continue; }
+            break;
         }
-        QFile::remove(dir.filePath(files[i]));
+        const QFileInfo fi(p);
+        if (fi.isFile() && !fi.isSymLink() && fi.size() > 0 && fi.size() <= 32LL * 1024 * 1024) {
+            QImage img(p);
+            if (!img.isNull()) {
+                const int frame = ingestStart_ + ingestNext_;
+                if (!cache_->contains(frame)) cache_->insert(frame, img);
+                saveToDisk(ingestVf_, frame, img);
+            }
+        }
+        QFile::remove(p);
+        ++ingestNext_;
+        ++processed;
     }
-    for (const QString& f : dir.entryList({QStringLiteral("f_*.jpg")}, QDir::Files))
-        QFile::remove(dir.filePath(f));
 
-    // Keep widening the background window while the user sits still (~indexing
-    // outward from the cursor). Reset happens on the next distant seek.
-    if (!busy_ && pendingFrame_ < 0 && burstCenter_ == currentFrame_ && expansion_ < 4) {
-        ++expansion_;
-        if (burstTimer_) burstTimer_->start(120);
+    if (ingestNext_ >= ingestCount_) {
+        for (const QString& f : dir.entryList({QStringLiteral("f_*.jpg")}, QDir::Files))
+            QFile::remove(dir.filePath(f));
+        if (ingestTimer_) ingestTimer_->stop();
+        ingestActive_ = false;
+        emit indexingActive(false);
+
+        if (!busy_ && pendingFrame_ < 0) {
+            if (burstCenter_ == currentFrame_ && expansion_ < 4) ++expansion_;
+            if (burstTimer_) burstTimer_->start(30);
+        }
     }
+}
+
+void PreviewEngine::startSequentialIndex() {
+    if (!hasSource() || seqDir_.isEmpty()) return;
+    // Only useful for the unfiltered (raw) preview; skip when a filter chain is active.
+    if (filterProvider_) {
+        const QString f0 = filterProvider_(0.0);
+        if (!f0.isEmpty()) return;
+    }
+
+    QDir sd(seqDir_);
+    if (!sd.exists()) QDir().mkpath(seqDir_);
+    for (const QString& f : sd.entryList({QStringLiteral("f_*.jpg")}, QDir::Files))
+        QFile::remove(sd.filePath(f));
+
+    const QString seqVf = info_.width > 640 ? QStringLiteral("scale=640:-2") : QString();
+
+    QStringList args;
+    args << "-loglevel" << "error"
+         << "-i" << sourcePath_;
+    if (!seqVf.isEmpty()) args << "-vf" << seqVf;
+    args << "-f" << "image2"
+         << "-vcodec" << "mjpeg"
+         << "-q:v" << "7"
+         << "-start_number" << "0"
+         << sd.filePath(QStringLiteral("f_%08d.jpg"));
+
+    if (indexProc_) {
+        indexProc_->disconnect(this);
+        indexProc_->deleteLater();
+    }
+    indexProc_ = new QProcess(this);
+    QString program = ffmpegPath_;
+#ifdef Q_OS_UNIX
+    program = QStringLiteral("nice");
+    args.prepend(ffmpegPath_);
+    args.prepend(QStringLiteral("19"));
+    args.prepend(QStringLiteral("-n"));
+#endif
+    indexProc_->setProgram(program);
+    indexProc_->setArguments(args);
+    indexProc_->setProcessChannelMode(QProcess::SeparateChannels);
+    connect(indexProc_, &QProcess::finished, this, &PreviewEngine::onIndexFinished);
+    seqIndexing_ = true;
+    emit indexingActive(true);
+    indexProc_->start();
+}
+
+void PreviewEngine::onIndexFinished(int exitCode, QProcess::ExitStatus status) {
+    Q_UNUSED(exitCode);
+    Q_UNUSED(status);
+    if (indexProc_) {
+        indexProc_->disconnect(this);
+        indexProc_->deleteLater();
+        indexProc_ = nullptr;
+    }
+    seqIndexing_ = false;
+    emit indexingActive(false);
 }
 
 void PreviewEngine::cancel() {
     pendingFrame_ = -1;
     if (burstTimer_) burstTimer_->stop();
-    if (proc_) {
-        proc_->disconnect(this);
-        if (proc_->state() != QProcess::NotRunning) {
-            proc_->kill();
-            proc_->waitForFinished(500);
+    if (ingestTimer_) ingestTimer_->stop();
+    ingestActive_ = false;
+
+    auto kill = [](QProcess*& p) {
+        if (!p) return;
+        QObject::disconnect(p, nullptr, nullptr, nullptr);
+        if (p->state() != QProcess::NotRunning) {
+            p->kill();
+            p->waitForFinished(500);
         }
-        proc_->deleteLater();
-        proc_ = nullptr;
-    }
-    if (burstProc_) {
-        burstProc_->disconnect(this);
-        if (burstProc_->state() != QProcess::NotRunning) {
-            burstProc_->kill();
-            burstProc_->waitForFinished(500);
-        }
-        burstProc_->deleteLater();
-        burstProc_ = nullptr;
-    }
+        p->deleteLater();
+        p = nullptr;
+    };
+    kill(proc_);
+    kill(burstProc_);
+    kill(indexProc_);
+
     burstRunning_ = false;
+    seqIndexing_ = false;
     busy_ = false;
     currentFrame_ = -1;
 }
