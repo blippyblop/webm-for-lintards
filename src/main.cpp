@@ -7,7 +7,7 @@ int main(int argc, char** argv) {
     QApplication::setApplicationName(QStringLiteral("WebM for Lintards"));
     QApplication::setApplicationDisplayName(QStringLiteral("WebM for Lintards"));
     QApplication::setOrganizationName(QStringLiteral("webmforlazies"));
-    QApplication::setApplicationVersion(QStringLiteral("0.7.0"));
+    QApplication::setApplicationVersion(QStringLiteral("0.8.0"));
 
     wc::MainWindow window;
     window.show();
