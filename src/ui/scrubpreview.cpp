@@ -3,6 +3,7 @@
 #include "ui/previewcanvas.h"
 #include "ui/timelinewidget.h"
 #include "preview/previewengine.h"
+#include "preview/previewrender.h"
 #include "core/previewfilter.h"
 
 #include <QVBoxLayout>
@@ -73,6 +74,9 @@ void ScrubPreview::setSource(const QString& path, const VideoInfo& info, const Q
     setupProvider();
     preview_->setFfmpegPath(ffmpegPath_);
     if (!path.isEmpty()) preview_->setSource(path, info);
+    preview_->setFrameTransform([this](const QImage& raw, double t) {
+        return renderPreviewFrame(raw, effectiveModel(), info_, t);
+    });
     gotoTime(0.0);
 }
 

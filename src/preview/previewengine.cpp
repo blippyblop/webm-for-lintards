@@ -1,5 +1,8 @@
 #include "preview/previewengine.h"
 #include "preview/framecache.h"
+#ifdef WC_HAVE_LIBAV
+#include "preview/avdecoder.h"
+#endif
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -81,7 +84,21 @@ void PreviewEngine::setSource(const QString& path, const VideoInfo& info) {
     QFile::setPermissions(seqDir_, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
                                        QFileDevice::ExeOwner);
 
+#ifdef WC_HAVE_LIBAV
+    if (av_) {
+        av_->stopDecoder();
+        av_->wait();
+        av_->deleteLater();
+        av_ = nullptr;
+    }
+    av_ = new AvDecoderThread(path, info, this);
+    connect(av_, &AvDecoderThread::frameReady, this, &PreviewEngine::onAvFrame);
+    connect(av_, &AvDecoderThread::failed, this, &PreviewEngine::onAvFailed);
+    av_->start();
+    startSequentialIndex();   // background whole-file pre-index (raw)
+#else
     startSequentialIndex();
+#endif
 }
 
 void PreviewEngine::clear() {
@@ -102,6 +119,14 @@ void PreviewEngine::clearCache() { cache_->clear(); }
 void PreviewEngine::setFilterProvider(std::function<QString(double)> fn) {
     filterProvider_ = std::move(fn);
     cache_->clear();
+}
+
+void PreviewEngine::setFrameTransform(std::function<QImage(const QImage&, double)> fn) {
+    transform_ = std::move(fn);
+    cache_->clear();
+#ifdef WC_HAVE_LIBAV
+    if (av_ && currentFrame_ >= 0) av_->requestFrame(currentFrame_);
+#endif
 }
 
 QString PreviewEngine::buildVf(double t) const {
@@ -174,6 +199,25 @@ void PreviewEngine::requestFrame(int frame) {
         return;
     }
 
+#ifdef WC_HAVE_LIBAV
+    if (av_) {
+        // Prefer the low-res sequential index (raw) and render filters Qt-side:
+        // instant once indexed. Otherwise decode in-process.
+        QImage seqRaw;
+        if (loadSeq(frame, seqRaw)) {
+            QImage out = transform_ ? transform_(seqRaw, info_.timeOfFrame(frame)) : seqRaw;
+            if (!out.isNull()) {
+                cache_->insert(frame, out);
+                emit frameReady(frame, out);
+                return;
+            }
+        }
+        currentFrame_ = frame;
+        av_->requestFrame(frame);
+        return;
+    }
+#endif
+
     const QString vf = buildVf(info_.timeOfFrame(frame));
 
     // 1) whole-file pre-index (unfiltered): instant
@@ -207,6 +251,9 @@ void PreviewEngine::requestFrame(int frame) {
 }
 
 void PreviewEngine::scheduleBurst(int centerFrame) {
+#ifdef WC_HAVE_LIBAV
+    if (av_) return;   // in-process decoder handles display directly
+#endif
     if (std::abs(centerFrame - burstCenter_) > 2) expansion_ = 1;
     burstCenter_ = centerFrame;
     if (burstTimer_ && !burstRunning_ && !ingestActive_) burstTimer_->start();
@@ -275,6 +322,9 @@ void PreviewEngine::onProcFinished(int exitCode, QProcess::ExitStatus status) {
 }
 
 void PreviewEngine::startBurst(int centerFrame) {
+#ifdef WC_HAVE_LIBAV
+    if (av_) return;
+#endif
     if (!hasSource() || burstRunning_ || ingestActive_) return;
     const long long total = info_.frameCount();
     if (total <= 1) return;
@@ -392,8 +442,14 @@ void PreviewEngine::ingestTick() {
 
 void PreviewEngine::startSequentialIndex() {
     if (!hasSource() || seqDir_.isEmpty()) return;
-    // Only useful for the unfiltered (raw) preview; skip when a filter chain is active.
-    if (filterProvider_) {
+#ifdef WC_HAVE_LIBAV
+    const bool avMode = (av_ != nullptr);
+#else
+    const bool avMode = false;
+#endif
+    // In-process mode renders filters Qt-side, so the raw index is always useful.
+    // In subprocess fallback it only helps when no filter chain is active.
+    if (!avMode && filterProvider_) {
         const QString f0 = filterProvider_(0.0);
         if (!f0.isEmpty()) return;
     }
@@ -448,6 +504,28 @@ void PreviewEngine::onIndexFinished(int exitCode, QProcess::ExitStatus status) {
     emit indexingActive(false);
 }
 
+#ifdef WC_HAVE_LIBAV
+void PreviewEngine::onAvFrame(int frame, const QImage& raw) {
+    QImage img = transform_ ? transform_(raw, info_.timeOfFrame(frame)) : raw;
+    if (img.isNull()) return;
+    cache_->insert(frame, img);
+    if (frame == currentFrame_) emit frameReady(frame, img);
+}
+
+void PreviewEngine::onAvFailed(const QString& message) {
+    emit error(message);
+    // Fall back to the subprocess preview path.
+    if (av_) {
+        av_->stopDecoder();
+        av_->wait();
+        av_->deleteLater();
+        av_ = nullptr;
+    }
+    startSequentialIndex();
+    if (currentFrame_ >= 0) requestFrame(currentFrame_);
+}
+#endif
+
 void PreviewEngine::cancel() {
     pendingFrame_ = -1;
     if (burstTimer_) burstTimer_->stop();
@@ -467,6 +545,15 @@ void PreviewEngine::cancel() {
     kill(proc_);
     kill(burstProc_);
     kill(indexProc_);
+
+#ifdef WC_HAVE_LIBAV
+    if (av_) {
+        av_->stopDecoder();
+        av_->wait();
+        av_->deleteLater();
+        av_ = nullptr;
+    }
+#endif
 
     burstRunning_ = false;
     seqIndexing_ = false;

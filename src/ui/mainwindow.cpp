@@ -26,6 +26,7 @@
 
 #include "core/commandbuilder.h"
 #include "core/previewfilter.h"
+#include "preview/previewrender.h"
 #include "core/mediaprobe.h"
 #include "core/encoder.h"
 #include "core/ytdlprunner.h"
@@ -71,8 +72,11 @@ namespace wc {
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     probe_ = new MediaProbe(ffprobePath_);
-    // Main-window preview stays RAW; filter previews live in the filter popups.
+    // Filter rendering for the main preview is done Qt-side on raw decoded frames.
     preview_ = new PreviewEngine(this);
+    preview_->setFrameTransform([this](const QImage& raw, double t) {
+        return renderPreviewFrame(raw, filters_, info_, t);
+    });
     encoder_ = new Encoder(this);
     ytdlp_ = new YtdlpRunner(this);
 

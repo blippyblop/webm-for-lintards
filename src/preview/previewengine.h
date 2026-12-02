@@ -20,6 +20,9 @@ class QTemporaryDir;
 namespace wc {
 
 class FrameCache;
+#ifdef WC_HAVE_LIBAV
+class AvDecoderThread;
+#endif
 
 class PreviewEngine : public QObject {
     Q_OBJECT
@@ -36,6 +39,9 @@ public:
     void clearCache();
 
     void setFilterProvider(std::function<QString(double)> fn);
+    // Optional Qt-side render of filters applied to raw decoded frames (used
+    // together with in-process decoding).
+    void setFrameTransform(std::function<QImage(const QImage&, double)> fn);
 
     bool hasSource() const { return !sourcePath_.isEmpty(); }
     double frameToSeconds(int frame) const { return info_.timeOfFrame(frame); }
@@ -51,6 +57,10 @@ private slots:
     void onBurstFinished(int exitCode, QProcess::ExitStatus status);
     void onIndexFinished(int exitCode, QProcess::ExitStatus status);
     void ingestTick();
+#ifdef WC_HAVE_LIBAV
+    void onAvFrame(int frame, const QImage& raw);
+    void onAvFailed(const QString& message);
+#endif
 
 private:
     void startDecode(int frame);
@@ -77,6 +87,10 @@ private:
     QProcess* proc_ = nullptr;
     QProcess* burstProc_ = nullptr;
     QProcess* indexProc_ = nullptr;
+#ifdef WC_HAVE_LIBAV
+    AvDecoderThread* av_ = nullptr;
+#endif
+    std::function<QImage(const QImage&, double)> transform_;
     QTimer* burstTimer_ = nullptr;
     QTimer* ingestTimer_ = nullptr;
 

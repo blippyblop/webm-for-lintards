@@ -25,7 +25,15 @@ count=0
 while IFS= read -r f; do
   count=$((count+1))
   obj="build/check/$(echo "$f" | tr '/' '_').o"
-  if ! out=$("$ZIG" c++ "${CXXFLAGS[@]}" -c "$f" -o "$obj" 2>&1); then
+  extra=()
+  if [[ "$f" == *preview/avdecoder.cpp ]]; then
+    if [ -z "${FFMPEG_INC:-}" ]; then
+      echo "skip  $f (set FFMPEG_INC=/path/to/ffmpeg/includes to check)"
+      continue
+    fi
+    extra=(-I"$FFMPEG_INC")
+  fi
+  if ! out=$("$ZIG" c++ "${CXXFLAGS[@]}" "${extra[@]}" -c "$f" -o "$obj" 2>&1); then
     echo "FAIL  $f"
     echo "$out" | head -40
     fail=1

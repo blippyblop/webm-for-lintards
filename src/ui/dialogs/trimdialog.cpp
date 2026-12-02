@@ -3,6 +3,7 @@
 #include "ui/previewcanvas.h"
 #include "ui/timelinewidget.h"
 #include "preview/previewengine.h"
+#include "preview/previewrender.h"
 #include "core/previewfilter.h"
 
 #include <QVBoxLayout>
@@ -128,6 +129,9 @@ TrimDialog::TrimDialog(FilterModel& model, const VideoInfo& info, QWidget* paren
         preview_->setFfmpegPath(ffmpegPath.isEmpty() ? QStringLiteral("ffmpeg") : ffmpegPath);
         preview_->setFilterProvider([this](double t) -> QString {
             return QString::fromStdString(buildPreviewVideoFilter(model_, info_, t));
+        });
+        preview_->setFrameTransform([this](const QImage& raw, double t) {
+            return renderPreviewFrame(raw, model_, info_, t);
         });
         connect(preview_, &PreviewEngine::frameReady, this, &TrimDialog::onFrameReady);
         preview_->setSource(inputPath_, info_);

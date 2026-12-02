@@ -28,7 +28,8 @@ jobs:
       - name: Install packaging deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y patchelf file libfuse2
+          sudo apt-get install -y patchelf file libfuse2 pkg-config \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
 
       - name: Install Qt
         uses: jurplel/install-qt-action@v4

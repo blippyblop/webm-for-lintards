@@ -26,6 +26,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install FFmpeg dev (Linux in-process decode)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
+
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:

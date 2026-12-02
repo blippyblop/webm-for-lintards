@@ -12,6 +12,13 @@ endif()
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets)
 
+# Optional in-process decoding (libav). When present we decode frames in-process
+# for smooth scrubbing; otherwise we fall back to ffmpeg subprocess previews.
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LIBAV QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+endif()
+
 # ---------------------------------------------------------------------------
 # Qt-free core: the "filter state -> ffmpeg argv" compiler + helpers.
 # Kept free of Qt so it is unit-testable with a plain C++ compiler.
@@ -40,6 +47,7 @@ set(APP_SOURCES
   # Preview subsystem
   src/preview/framecache.cpp
   src/preview/previewengine.cpp
+  src/preview/previewrender.cpp
 
   # UI shell
   src/ui/mainwindow.cpp
@@ -77,6 +85,7 @@ set(APP_HEADERS
   src/core/ytdlprunner.h
   src/preview/framecache.h
   src/preview/previewengine.h
+  src/preview/previewrender.h
   src/ui/mainwindow.h
   src/ui/previewcanvas.h
   src/ui/timelinewidget.h
@@ -107,6 +116,15 @@ set(APP_HEADERS
 add_executable(webmconverter-qt ${APP_SOURCES} ${APP_HEADERS})
 target_include_directories(webmconverter-qt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(webmconverter-qt PRIVATE wc_core Qt6::Widgets Qt6::Gui Qt6::Core)
+
+if(LIBAV_FOUND)
+  target_sources(webmconverter-qt PRIVATE src/preview/avdecoder.cpp src/preview/avdecoder.h)
+  target_compile_definitions(webmconverter-qt PRIVATE WC_HAVE_LIBAV)
+  target_link_libraries(webmconverter-qt PRIVATE PkgConfig::LIBAV)
+  message(STATUS "In-process libav decoding: ENABLED (${LIBAV_VERSION})")
+else()
+  message(STATUS "In-process libav decoding: unavailable -> ffmpeg subprocess previews")
+endif()
 
 if(MSVC)
   target_compile_options(webmconverter-qt PRIVATE /W3)
