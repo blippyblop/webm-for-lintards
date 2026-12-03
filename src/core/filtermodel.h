@@ -102,7 +102,7 @@ struct FilterModel {
     std::string resizeAlgo = "bicubic";
 
     int rotateDegrees = 0;                     // 0/90/180/270
-    std::optional<int> rateFps;                // change frame rate
+    int ratePercent = 100;                     // playback speed multiplier (%, 100 = unchanged)
     bool dynamicRateEnabled = false;
     std::vector<KeyframeRate> dynamicRate;     // speed ramp keyframes
     bool dynamicRateSmoothing = true;          // blend rates near each keyframe

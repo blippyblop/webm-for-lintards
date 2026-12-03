@@ -58,6 +58,7 @@ private:
     std::string audioEncoder() const;
     std::string rateControlArgs() const;
     double clipDuration() const;
+    double speedFactor() const;
 
     const VideoInfo& info_;
     const FilterModel& f_;

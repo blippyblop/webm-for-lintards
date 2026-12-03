@@ -220,7 +220,6 @@ static void testBuilderResizeRotateRate() {
     FilterModel f = emptyFilters();
     f.resizeEnabled = true; f.resizeW = 1280; f.resizeH = 720; f.resizeAlgo = "lanczos";
     f.rotateDegrees = 90;
-    f.rateFps = 24;
     EncodingOptions e;
     e.twoPass = false;
     CommandBuilder b(info, f, e);
@@ -228,7 +227,76 @@ static void testBuilderResizeRotateRate() {
     const auto& a = p[0].args;
     CHECK(hasSubstr(a, "scale=1280:720:flags=lanczos"));
     CHECK(hasSubstr(a, "transpose=1"));
-    CHECK(argAfter(a, "-r") == "24");
+    CHECK(argAfter(a, "-r").empty());   // Rate is a speed change, not an fps flag
+}
+
+// The original "Rate" filter is a playback speed multiplier (see
+// Filters/Rate.cs: settb=1/9000,setpts=(PTS-STARTPTS)/Multiplier). Regression
+// guard for the bug where 400% left a 114 s clip at 114 s / 1 MB instead of
+// producing a ~28.5 s clip that still hit the 4 MB size target.
+static void testRateFilterIsSpeed() {
+    VideoInfo info = sampleInfo();   // 60 s
+    {
+        FilterModel f = emptyFilters();
+        f.ratePercent = 400;
+        EncodingOptions e; e.twoPass = false; e.sizeLimitBytes = 0;
+        CommandBuilder b(info, f, e);
+        CHECK(b.videoFilterGraph().find("settb=1/9000") != std::string::npos);
+        CHECK(b.videoFilterGraph().find("setpts='(PTS-STARTPTS)/4'") != std::string::npos);
+        CHECK_NEAR(b.outputDuration(), 15.0, 1e-9);
+
+        auto p = b.build("/tmp/in.mp4", "/tmp/out.webm");
+        CHECK(hasToken(p[0].args, "-filter_complex"));
+        CHECK(argAfter(p[0].args, "-r").empty());
+    }
+    {
+        // Half speed doubles both duration and audio, and must not be clipped
+        // by the output-side -t of a trim.
+        FilterModel f = emptyFilters();
+        f.ratePercent = 50;
+        f.trim = TrimRange{10.0, 30.0};
+        EncodingOptions e; e.twoPass = false; e.sizeLimitBytes = 0;
+        e.disableAudio = false;
+        CommandBuilder b(info, f, e);
+        CHECK_NEAR(b.outputDuration(), 40.0, 1e-9);   // 20 s / 0.5
+        auto p = b.build("/tmp/in.mp4", "/tmp/out.webm");
+        CHECK(argAfter(p[0].args, "-ss") == "10");
+        CHECK(argAfter(p[0].args, "-t") == "40");     // scaled, not 20
+        CHECK(hasSubstr(p[0].args, "atempo=0.5"));
+    }
+    {
+        // 4x audio speed must be chained (atempo tops out at 2.0 per instance).
+        FilterModel f = emptyFilters();
+        f.ratePercent = 400;
+        EncodingOptions e; e.twoPass = false; e.sizeLimitBytes = 0;
+        e.disableAudio = false;
+        CommandBuilder b(info, f, e);
+        const std::string af = b.audioFilterArgs();
+        int n = 0;
+        for (size_t pos = 0; (pos = af.find("atempo=", pos)) != std::string::npos; ++pos) ++n;
+        CHECK(n == 2);
+    }
+    {
+        // Size targeting must be derived from output (sped-up) duration.
+        FilterModel slow = emptyFilters();
+        FilterModel fast = emptyFilters();
+        fast.ratePercent = 400;
+        EncodingOptions e; e.twoPass = false;   // default 4 MB cap
+        CommandBuilder bs(info, slow, e);
+        CommandBuilder bf(info, fast, e);
+        CHECK(bf.effectiveVideoKbps() > bs.effectiveVideoKbps());
+        CHECK_NEAR(static_cast<double>(bf.effectiveVideoKbps()) /
+                   static_cast<double>(bs.effectiveVideoKbps()), 4.0, 0.05);
+    }
+    {
+        // 100% must not emit any rate filters at all.
+        FilterModel f = emptyFilters();
+        f.ratePercent = 100;
+        EncodingOptions e; e.twoPass = false; e.sizeLimitBytes = 0;
+        CommandBuilder b(info, f, e);
+        CHECK(b.videoFilterGraph().empty());
+        CHECK_NEAR(b.outputDuration(), 60.0, 1e-9);
+    }
 }
 
 static void testBuilderDynamicCrop() {
@@ -405,6 +473,7 @@ int main() {
     testBuilderMp4H264AudioDisabled();
     testBuilderAlphaAndHdr();
     testBuilderResizeRotateRate();
+    testRateFilterIsSpeed();
     testBuilderDynamicCrop();
     testEncodingDefaultsAndAudioMap();
     testOutputDurationWithTrim();

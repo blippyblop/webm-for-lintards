@@ -132,7 +132,8 @@ void AppliedFiltersPanel::setModel(const FilterModel& f) {
     if (f.crop.enabled) addItem(FilterKind::Crop, tr("Crop"), QColor(0x6a, 0x1b, 0x9a));
     if (f.resizeEnabled) addItem(FilterKind::Resize, tr("Resize"), QColor(0x00, 0x69, 0x5c));
     if (f.rotateDegrees % 360 != 0) addItem(FilterKind::Rotate, tr("Rotate"), QColor(0x00, 0x69, 0x5c));
-    if (f.rateFps) addItem(FilterKind::Rate, tr("Rate"), QColor(0x45, 0x27, 0xa0));
+    if (f.ratePercent != 100)
+        addItem(FilterKind::Rate, tr("Rate %1%").arg(f.ratePercent), QColor(0x45, 0x27, 0xa0));
     if (f.dynamicRateEnabled && f.dynamicRate.size() >= 2)
         addItem(FilterKind::DynamicRate, tr("Dyn. Speed"), QColor(0x5e, 0x35, 0xb1));
     if (f.caption.enabled) addItem(FilterKind::Caption, tr("Caption"), QColor(0xc6, 0x28, 0x28));

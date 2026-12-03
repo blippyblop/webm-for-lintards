@@ -5,15 +5,16 @@
 #include "core/filtermodel.h"
 #include "core/videoinfo.h"
 
-class QCheckBox;
-class QSpinBox;
-class QSlider;
+class QDoubleSpinBox;
 class QLabel;
+class QSlider;
+class QSpinBox;
 
 namespace wc {
 
-// Edits FilterModel::rateFps. Checking "Keep source rate" clears the optional
-// frame-rate override.
+// Edits FilterModel::ratePercent. Like the original RateForm this is a
+// playback *speed* multiplier: 400% plays four times faster and produces a
+// quarter-length clip. 100% means "no rate filter".
 class RateDialog : public QDialog {
     Q_OBJECT
 public:
@@ -22,13 +23,18 @@ public:
     void accept() override;
 
 private:
+    void syncFromPercent(int percent);
+    void syncFromFps(double fps);
+    void updatePreview();
+
     FilterModel& model_;
     const VideoInfo& info_;
 
-    QCheckBox* keepSource_ = nullptr;
-    QSpinBox* fps_ = nullptr;
-    QSlider* percent_ = nullptr;
-    QLabel* percentLabel_ = nullptr;
+    QSpinBox* percentSpin_ = nullptr;
+    QSlider* percentSlider_ = nullptr;
+    QDoubleSpinBox* fpsSpin_ = nullptr;
+    QLabel* originalLabel_ = nullptr;
+    QLabel* scaledLabel_ = nullptr;
 };
 
 } // namespace wc

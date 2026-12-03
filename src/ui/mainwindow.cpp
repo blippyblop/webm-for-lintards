@@ -549,7 +549,7 @@ void MainWindow::onDeleteFilter(FilterKind kind) {
         case FilterKind::Crop: filters_.crop = Crop{}; break;
         case FilterKind::Resize: filters_.resizeEnabled = false; break;
         case FilterKind::Rotate: filters_.rotateDegrees = 0; break;
-        case FilterKind::Rate: filters_.rateFps.reset(); break;
+        case FilterKind::Rate: filters_.ratePercent = 100; break;
         case FilterKind::DynamicRate: filters_.dynamicRateEnabled = false; filters_.dynamicRate.clear(); break;
         case FilterKind::Caption: filters_.caption = Caption{}; break;
         case FilterKind::Subtitle: filters_.subtitle = SubtitleTrack{}; break;

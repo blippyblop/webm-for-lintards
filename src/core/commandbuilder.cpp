@@ -226,14 +226,24 @@ double CommandBuilder::clipDuration() const {
     return info_.durationSeconds;
 }
 
-double CommandBuilder::outputDuration() const {
-    double d = clipDuration();
+// Combined speed multiplier applied by the filtergraph (dynamic ramp mean and
+// the static Rate filter). 1.0 = unchanged. Used for progress/ETA, the size
+// target, and the output-side trim length.
+double CommandBuilder::speedFactor() const {
+    double speed = 1.0;
     if (f_.dynamicRateEnabled && f_.dynamicRate.size() >= 2) {
         double sum = 0.0;
         for (const auto& k : f_.dynamicRate) sum += k.rate;
         const double mean = sum / static_cast<double>(f_.dynamicRate.size());
-        if (mean > 0.01) d /= mean;
+        if (mean > 0.01) speed *= mean;
     }
+    if (f_.ratePercent > 0 && f_.ratePercent != 100)
+        speed *= f_.ratePercent / 100.0;
+    return speed > 0.01 ? speed : 1.0;
+}
+
+double CommandBuilder::outputDuration() const {
+    double d = clipDuration() / speedFactor();
     if (f_.loop) d *= 2.0;   // forward+reverse concat
     return d > 0.0 ? d : info_.durationSeconds;
 }
@@ -244,7 +254,9 @@ int CommandBuilder::effectiveAudioKbps() const {
 
 int CommandBuilder::effectiveVideoKbps() const {
     if (e_.sizeLimitBytes > 0) {
-        SizePlan plan = planForSize(clipDuration(), e_.sizeLimitBytes, effectiveAudioKbps());
+        // Use the *output* duration (trim/speed/loop applied) so a 4 MB target
+        // actually yields ~4 MB instead of over/undershooting.
+        SizePlan plan = planForSize(outputDuration(), e_.sizeLimitBytes, effectiveAudioKbps());
         return plan.videoKbps;
     }
     return e_.videoBitrateKbps;
@@ -267,6 +279,7 @@ bool CommandBuilder::hasVideoFilters() const {
     if (f_.reverse) return true;
     if (f_.loop) return true;
     if (f_.stabilization.enabled) return true;
+    if (f_.ratePercent > 0 && f_.ratePercent != 100) return true;
     return false;
 }
 
@@ -357,6 +370,15 @@ std::string CommandBuilder::videoFilterGraph() const {
         chain.push_back("setpts='(PTS-STARTPTS)/(" + rateExpr + ")'");
     }
 
+    // Static playback speed (original "Change Rate"): setpts speeds/slows.
+    // settb keeps the timestamp precision the original used (1/9000 s) so
+    // 4x speed at 30 fps lands on exact 8.333 ms steps instead of rounding.
+    if (f_.ratePercent > 0 && f_.ratePercent != 100) {
+        const double speed = f_.ratePercent / 100.0;
+        chain.emplace_back("settb=1/9000");
+        chain.push_back("setpts='(PTS-STARTPTS)/" + num(speed) + "'");
+    }
+
     if (f_.eq.enabled) {
         chain.push_back("eq=gamma=" + num(std::clamp(f_.eq.gamma, 0.1, 10.0)) +
                         ":saturation=" + num(std::clamp(f_.eq.saturation, 0.0, 4.0)) +
@@ -383,7 +405,9 @@ std::string CommandBuilder::videoFilterGraph() const {
     }
 
     if (f_.fade.enabled) {
-        const double dur = clipDuration();
+        // Fade is applied before reverse/loop, so use the trimmed + speed-
+        // adjusted span (without loop doubling).
+        const double dur = clipDuration() / speedFactor();
         if (f_.fade.inDuration > 0)
             chain.push_back("fade=t=in:st=0:d=" + num(std::max(0.0, f_.fade.inDuration)));
         if (f_.fade.outDuration > 0) {
@@ -410,7 +434,15 @@ std::string CommandBuilder::videoFilterGraph() const {
 
     // --- Loop (forward + reverse concat, repeated) ---
     if (f_.loop) {
-        const long long frames = std::max<long long>(1, info_.frameCount());
+        // The loop filter repeats the *filtered* segment, so its frame count
+        // must reflect trims and speed changes, not the source frame count.
+        long long frames = std::max<long long>(1, info_.frameCount());
+        const double fps = info_.frameRateValue();
+        if (fps > 0.0) {
+            const double segment = outputDuration() / 2.0;   // loop == fwd+rev
+            if (segment > 0.0)
+                frames = std::max<long long>(1, static_cast<long long>(std::llround(segment * fps)));
+        }
         graph += cur + "split[lf][lb];[lb]reverse[rv];[lf][rv]concat=n=2:v=1[lp];[lp]loop=loop=1:size=" +
                  std::to_string(frames) + "[vout]";
         return graph;
@@ -469,10 +501,7 @@ std::string CommandBuilder::videoCodecArgs() const {
     if (e_.threads > 0) { a.push_back("-threads"); a.push_back(std::to_string(e_.threads)); }
     if (e_.slices > 0) { a.push_back("-slices"); a.push_back(std::to_string(e_.slices)); }
 
-    // Frame rate: explicit encoding target wins, else the "change rate" filter.
-    int outFps = e_.targetFps;
-    if (outFps <= 0 && f_.rateFps && *f_.rateFps > 0) outFps = *f_.rateFps;
-    if (outFps > 0) { a.push_back("-r"); a.push_back(std::to_string(outFps)); }
+    if (e_.targetFps > 0) { a.push_back("-r"); a.push_back(std::to_string(e_.targetFps)); }
 
     if (e_.hdr) {
         a.push_back("-color_primaries"); a.push_back("bt2020");
@@ -489,16 +518,19 @@ std::string CommandBuilder::audioFilterArgs() const {
     if (f_.delayAudioMs > 0) {
         af.push_back("adelay=" + std::to_string(f_.delayAudioMs) + "|" + std::to_string(f_.delayAudioMs));
     }
+    auto addAtempo = [&af](double rate) {
+        if (rate <= 0.0) return;
+        while (rate > 2.0001) { af.emplace_back("atempo=2.0"); rate /= 2.0; }
+        while (rate < 0.4999) { af.emplace_back("atempo=0.5"); rate /= 0.5; }
+        if (std::fabs(rate - 1.0) > 0.001) af.push_back("atempo=" + num(rate));
+    };
     if (f_.dynamicRateEnabled && f_.dynamicRate.size() >= 2) {
-        // Approximate constant atempo from the mean speed multiplier.
         double sum = 0.0;
         for (const auto& k : f_.dynamicRate) sum += k.rate;
-        double mean = sum / f_.dynamicRate.size();
-        if (mean > 0.01 && std::fabs(mean - 1.0) > 0.001) {
-            double r = std::clamp(mean, 0.5, 2.0);
-            af.push_back("atempo=" + num(r));
-        }
+        addAtempo(sum / f_.dynamicRate.size());
     }
+    if (f_.ratePercent > 0 && f_.ratePercent != 100)
+        addAtempo(f_.ratePercent / 100.0);
     return join(af, ",");
 }
 
@@ -511,8 +543,12 @@ void CommandBuilder::appendInputArgs(std::vector<std::string>& a, const std::str
     a.push_back("-i");
     a.push_back(inputPath);
     if (!multi && f_.trim && f_.trim->end > f_.trim->start) {
+        // -t is an *output* option: a speed change maps the trimmed source span
+        // to a different amount of output time (400% turns a 114 s selection
+        // into 28.5 s, 50% into 228 s). Without scaling, slow motion would be
+        // cut back to source length.
         a.push_back("-t");
-        a.push_back(num(f_.trim->end - f_.trim->start));
+        a.push_back(num((f_.trim->end - f_.trim->start) / speedFactor()));
     }
 }
 

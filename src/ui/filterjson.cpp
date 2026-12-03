@@ -78,8 +78,8 @@ QJsonObject filterToJson(const FilterModel& f) {
 
     if (f.rotateDegrees % 360 != 0)
         o["rotateDegrees"] = f.rotateDegrees;
-    if (f.rateFps)
-        o["rateFps"] = *f.rateFps;
+    if (f.ratePercent != 100)
+        o["ratePercent"] = f.ratePercent;
 
     if (f.dynamicRateEnabled && !f.dynamicRate.empty()) {
         QJsonObject d;
@@ -212,7 +212,7 @@ bool filterFromJson(const QJsonObject& o, FilterModel& f, QString* error) {
         int rot = ((ri(o, "rotateDegrees", 0) % 360) + 360) % 360;
         m.rotateDegrees = (rot == 90 || rot == 180 || rot == 270) ? rot : 0;
     }
-    if (o.contains("rateFps")) m.rateFps = std::clamp(ri(o, "rateFps", 0), 1, 1000);
+    m.ratePercent = std::clamp(ri(o, "ratePercent", 100), 1, 800);
 
     if (o.contains("dynamicRate") && o["dynamicRate"].isObject()) {
         const QJsonObject d = o["dynamicRate"].toObject();

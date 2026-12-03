@@ -46,7 +46,10 @@ Done.
 * Trim, and multi-trim (several ranges concatenated in one pass)
 * Crop, and **dynamic crop** — keyframed tracking of a moving region
 * Dynamic speed — keyframed speed ramps with easing
-* Resize (bicubic/bilinear/nearest/lanczos), rotate 90/180/270, change frame rate
+* Rate — playback speed multiplier (5–400 %), matching the original's
+  `setpts`-based speed change: 400 % makes the clip 4x shorter, not just a
+  higher frame rate
+* Resize (bicubic/bilinear/nearest/lanczos), rotate 90/180/270
 * Captions (`drawtext`), subtitle burn-in, image overlay
 * Fade in/out, EQ (gamma/saturation/contrast), denoise, deinterlace
 * Audio: delay, loudness normalisation, amplify, mono
@@ -201,8 +204,8 @@ QTINC=/path/to/qt6/include ZIG=zig scripts/check_qt_compile.sh
   the core emits interpolated ffmpeg expressions (`crop=x='...'`,
   `setpts='PTS/(...)'`).
 * **Target filesize** overrides the bitrate fields: enter e.g. `8M` and the
-  builder solves video bitrate = (target × 0.98 − audio) for the clip duration,
-  and adds `-fs` as a hard cap.
+  builder solves video bitrate = (target × 0.98 − audio) for the *output*
+  duration (after trims and speed changes), and adds `-fs` as a hard cap.
 * **Two-pass** is worth it for VP9 at low bitrates; it writes `<output>.2pass`
   files next to the output and cleans up after pass 2 (delete them manually if a
   run is cancelled).

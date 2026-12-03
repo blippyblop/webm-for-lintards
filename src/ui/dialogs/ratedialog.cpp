@@ -3,102 +3,165 @@
 #include <algorithm>
 #include <cmath>
 
-#include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
+#include <QVBoxLayout>
 
 namespace wc {
 
 namespace {
-constexpr int kMinFps = 1;
-constexpr int kMaxFps = 240;
-constexpr int kFallbackFps = 30;
+constexpr int kMinPercent = 5;      // 5% = 20x slower
+constexpr int kMaxPercent = 400;    // 400% = 4x faster (original trackbar range)
+constexpr int kDefaultPercent = 100;
+
+QString formatDuration(double seconds) {
+    if (!(seconds > 0.0) || !std::isfinite(seconds))
+        return QStringLiteral("--:--:--");
+    const long long total = static_cast<long long>(std::llround(seconds));
+    const long long h = total / 3600;
+    const long long m = (total % 3600) / 60;
+    const long long s = total % 60;
+    return QStringLiteral("%1:%2:%3")
+        .arg(h, 2, 10, QLatin1Char('0'))
+        .arg(m, 2, 10, QLatin1Char('0'))
+        .arg(s, 2, 10, QLatin1Char('0'));
+}
 } // namespace
 
 RateDialog::RateDialog(FilterModel& model, const VideoInfo& info, QWidget* parent)
     : QDialog(parent), model_(model), info_(info) {
-    setWindowTitle(tr("Frame Rate"));
+    setWindowTitle(tr("Rate"));
 
     const double sourceFps = info_.frameRateValue();
-    int initialFps = model_.rateFps.has_value() ? *model_.rateFps
-                                                : static_cast<int>(std::lround(sourceFps));
-    if (initialFps <= 0)
-        initialFps = kFallbackFps;
-    initialFps = std::clamp(initialFps, kMinFps, kMaxFps);
+    const int initialPercent = std::clamp(model_.ratePercent, kMinPercent, kMaxPercent);
 
-    keepSource_ = new QCheckBox(tr("Keep source rate"), this);
-    keepSource_->setChecked(!model_.rateFps.has_value());
+    auto* form = new QFormLayout;
 
-    fps_ = new QSpinBox(this);
-    fps_->setRange(kMinFps, kMaxFps);
-    fps_->setValue(initialFps);
-    fps_->setSuffix(tr(" fps"));
+    percentSpin_ = new QSpinBox(this);
+    percentSpin_->setRange(kMinPercent, kMaxPercent);
+    percentSpin_->setSingleStep(5);
+    percentSpin_->setSuffix(tr(" %"));
+    percentSpin_->setValue(initialPercent);
 
-    auto* form = new QFormLayout(this);
+    percentSlider_ = new QSlider(Qt::Horizontal, this);
+    percentSlider_->setRange(kMinPercent, kMaxPercent);
+    percentSlider_->setSingleStep(5);
+    percentSlider_->setPageStep(25);
+    percentSlider_->setValue(initialPercent);
+
+    auto* percentRow = new QHBoxLayout;
+    percentRow->addWidget(percentSlider_, 1);
+    percentRow->addWidget(percentSpin_);
+    form->addRow(tr("Playback speed:"), percentRow);
+
+    fpsSpin_ = new QDoubleSpinBox(this);
+    fpsSpin_->setRange(0.1, 240.0);
+    fpsSpin_->setDecimals(3);
+    fpsSpin_->setSuffix(tr(" fps"));
+    fpsSpin_->setEnabled(sourceFps > 0.0);
     if (sourceFps > 0.0) {
-        form->addRow(tr("Source rate:"),
-                     new QLabel(QString::number(sourceFps, 'f', 3) + tr(" fps"), this));
+        fpsSpin_->setValue(sourceFps * initialPercent / 100.0);
     } else {
-        form->addRow(tr("Source rate:"), new QLabel(tr("unknown"), this));
+        fpsSpin_->setSpecialValueText(tr("unknown"));
     }
-    form->addRow(keepSource_);
-    form->addRow(tr("Target rate:"), fps_);
+    form->addRow(tr("Equivalent rate:"), fpsSpin_);
 
-    percent_ = new QSlider(Qt::Horizontal, this);
-    percent_->setRange(10, 400);
-    percent_->setSingleStep(5);
-    percentLabel_ = new QLabel(this);
-    auto* pctRow = new QHBoxLayout;
-    pctRow->addWidget(percent_, 1);
-    pctRow->addWidget(percentLabel_);
-    form->addRow(tr("Rate %:"), pctRow);
+    auto* preview = new QGroupBox(tr("Duration"), this);
+    auto* previewForm = new QFormLayout(preview);
+    originalLabel_ = new QLabel(preview);
+    scaledLabel_ = new QLabel(preview);
+    previewForm->addRow(tr("Original:"), originalLabel_);
+    previewForm->addRow(tr("After rate change:"), scaledLabel_);
 
-    if (sourceFps > 0.0) {
-        const int pct = std::clamp(static_cast<int>(std::lround(initialFps / sourceFps * 100.0)), 10, 400);
-        percent_->setValue(pct);
-    } else {
-        percent_->setValue(100);
-    }
-    percentLabel_->setText(QString::number(percent_->value()) + QLatin1Char('%'));
-
-    connect(percent_, &QSlider::valueChanged, this, [this, sourceFps](int pct) {
-        percentLabel_->setText(QString::number(pct) + QLatin1Char('%'));
-        if (sourceFps > 0.0) {
-            QSignalBlocker b(fps_);
-            fps_->setValue(std::clamp(static_cast<int>(std::lround(sourceFps * pct / 100.0)),
-                                      kMinFps, kMaxFps));
-        }
-    });
-    connect(fps_, &QSpinBox::valueChanged, this, [this, sourceFps](int value) {
-        if (sourceFps <= 0.0) return;
-        QSignalBlocker b(percent_);
-        percent_->setValue(std::clamp(static_cast<int>(std::lround(value / sourceFps * 100.0)), 10, 400));
-        percentLabel_->setText(QString::number(percent_->value()) + QLatin1Char('%'));
-    });
+    auto* note = new QLabel(tr("This changes playback speed (video and audio), not the "
+                               "encoded frame rate. 400% makes the clip 4x shorter; "
+                               "50% makes it 2x longer."),
+                            this);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color:#666;"));
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    form->addRow(buttons);
+    auto* reset = buttons->addButton(tr("Reset to 100%"), QDialogButtonBox::ResetRole);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->addLayout(form);
+    layout->addWidget(preview);
+    layout->addWidget(note);
+    layout->addWidget(buttons);
+
+    connect(percentSlider_, &QSlider::valueChanged, this, [this](int v) {
+        QSignalBlocker b(percentSpin_);
+        percentSpin_->setValue(v);
+        syncFromPercent(v);
+    });
+    connect(percentSpin_, &QSpinBox::valueChanged, this, [this](int v) {
+        QSignalBlocker b(percentSlider_);
+        percentSlider_->setValue(v);
+        syncFromPercent(v);
+    });
+    connect(fpsSpin_, &QDoubleSpinBox::valueChanged, this, [this](double v) {
+        syncFromFps(v);
+    });
+    connect(reset, &QPushButton::clicked, this, [this] {
+        percentSpin_->setValue(kDefaultPercent);
+        percentSlider_->setValue(kDefaultPercent);
+        syncFromPercent(kDefaultPercent);
+    });
     connect(buttons, &QDialogButtonBox::accepted, this, &RateDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &RateDialog::reject);
 
-    connect(keepSource_, &QCheckBox::toggled, fps_, &QSpinBox::setDisabled);
-    connect(keepSource_, &QCheckBox::toggled, percent_, &QSlider::setDisabled);
-    fps_->setDisabled(keepSource_->isChecked());
-    percent_->setDisabled(keepSource_->isChecked());
+    updatePreview();
+}
+
+void RateDialog::syncFromPercent(int percent) {
+    const double sourceFps = info_.frameRateValue();
+    if (sourceFps > 0.0) {
+        QSignalBlocker b(fpsSpin_);
+        fpsSpin_->setValue(std::clamp(sourceFps * percent / 100.0, 0.1, 240.0));
+    }
+    updatePreview();
+}
+
+void RateDialog::syncFromFps(double fps) {
+    const double sourceFps = info_.frameRateValue();
+    if (sourceFps <= 0.0)
+        return;
+    const int percent = std::clamp(static_cast<int>(std::lround(fps / sourceFps * 100.0)),
+                                   kMinPercent, kMaxPercent);
+    QSignalBlocker b1(percentSpin_);
+    QSignalBlocker b2(percentSlider_);
+    percentSpin_->setValue(percent);
+    percentSlider_->setValue(percent);
+    updatePreview();
+}
+
+void RateDialog::updatePreview() {
+    // The original RateForm previews against the current clip length, so take
+    // an active trim into account instead of always using source duration.
+    double duration = info_.durationSeconds;
+    if (!model_.multiTrim.empty()) {
+        double total = 0.0;
+        for (const auto& r : model_.multiTrim)
+            if (r.end > r.start) total += (r.end - r.start);
+        if (total > 0.0) duration = total;
+    } else if (model_.trim && model_.trim->end > model_.trim->start) {
+        duration = model_.trim->end - model_.trim->start;
+    }
+    const double speed = std::max(0.01, percentSpin_->value() / 100.0);
+    originalLabel_->setText(formatDuration(duration));
+    scaledLabel_->setText(formatDuration(duration / speed));
 }
 
 void RateDialog::accept() {
-    if (keepSource_->isChecked()) {
-        model_.rateFps.reset();
-    } else {
-        model_.rateFps = std::clamp(fps_->value(), kMinFps, kMaxFps);
-    }
-
+    model_.ratePercent = std::clamp(percentSpin_->value(), kMinPercent, kMaxPercent);
     QDialog::accept();
 }
 
